@@ -1,166 +1,87 @@
-// L064-json-patch: json.patch (RFC 6902 over Rego values, sets included), json.pointer_escape.
+// L064-json-patch: json.patch (RFC 6902 over Rego values, sets included), json.pointer_escape. Its row is in
+// DESIGN.md "Leaves"; semantics are OPA v1.23.0's (v1/topdown/json.go over its internal jsonpatch EditTree,
+// in ./json-patch/tree.js).
+//
+// Operand 2 must be an array of operation objects, applied in order to one edit tree; the first operation that
+// does not apply fails the whole call. An operation is checked in OPA's order: "path" present, "op" present
+// and a string, "path" a string or an array of segments, "op" recognized, then "value" (add, replace, test)
+// or "from" (move, copy, itself a path) present. Unrecognized members are ignored.
+//
+// A string path is a JSON Pointer (RFC 6901): "" names the whole document; otherwise every leading "/" is
+// dropped (OPA's set examples write "foo/b" and "//a" reads as "a"), the rest is cut on "/" and each segment
+// unescapes `~1` to `/` then `~0` to `~`. An array path's segments are values as they stand, matched against
+// object keys and set elements by value; a number segment indexes an array, as does a plain decimal string.
+//
+// add inserts into an array (live index 0..len, or "-" to append), sets an object member whether or not it
+// was there, and adds a set element, whose final segment must equal the value. remove needs its target to
+// exist. replace is remove then add, so replacing a set element only succeeds when the value is the element
+// itself, and a replace inside a set element fails when the removal changed that element. test needs the
+// target to exist and equal "value". move is get, remove, add; copy is get, add. The root may be added to,
+// replaced, tested and copied from; removing it leaves a deleted root, which later operations meet with
+// OPA's deleted-root errors and which a call may not end on.
+//
+// json.pointer_escape escapes one segment for a string path: `~` to `~0`, then `/` to `~1`.
 
-import { isInteger, toBigInt } from '../core/number.js';
-import { builtinError, operandOf } from '../core/operands.js';
+import { operandError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
-import { arrayOf, equal, isArray, isNumber, isObject, isSet, isString, objectOf, setOf } from '../core/value.js';
+import { equal, isArray, isObject, isString, typeName } from '../core/value.js';
+import { NAME, fail, termText } from './json-patch/term.js';
+import { NIL, deleteAt, finish, getAt, insertAt, nodeOf } from './json-patch/tree.js';
 
-const NAME = 'json.patch';
-const fail = (message) => { throw builtinError(NAME, message); };
-
-function parsePath(path) {
+function segmentsOf(path) {
   if (isArray(path)) return [...path];
-  if (!isString(path)) fail('path must be a string or an array');
+  if (!isString(path)) {
+    throw operandError(NAME, 2, `must be one of {set, array} containing string paths or array of path segments but got ${typeName(path)}`);
+  }
   if (path === '') return [];
-  const parts = path.split('/');
-  if (parts[0] === '') parts.shift();
-  return parts.map((part) => part.replaceAll('~1', '/').replaceAll('~0', '~'));
+  return path.replace(/^\/+/, '').split('/').map((part) => part.replaceAll('~1', '/').replaceAll('~0', '~'));
 }
 
-function arrayIndex(key, length, allowEnd) {
-  let index = null;
-  if (isString(key) && key === '-' && allowEnd) return length;
-  if (isString(key) && /^(?:0|[1-9][0-9]*)$/.test(key)) index = Number(key);
-  if (isNumber(key) && isInteger(key)) {
-    const big = toBigInt(key);
-    if (big !== null && big >= 0n && big <= BigInt(Number.MAX_SAFE_INTEGER)) index = Number(big);
-  }
-  const limit = allowEnd ? length : length - 1;
-  if (index === null || index > limit) fail('path does not exist');
-  return index;
-}
-
-function getAt(node, path) {
-  let current = node;
-  for (const key of path) {
-    if (isObject(current)) {
-      if (!current.has(key)) fail('path does not exist');
-      current = current.get(key);
-    } else if (isArray(current)) {
-      current = current[arrayIndex(key, current.length, false)];
-    } else if (isSet(current)) {
-      if (!current.has(key)) fail('path does not exist');
-      current = [...current.values()].find((value) => equal(value, key));
-    } else {
-      fail('path does not exist');
-    }
-  }
-  return current;
-}
-
-function applyAt(node, path, op, value) {
-  if (path.length === 0) {
-    if (op === 'add' || op === 'replace') return value;
-    if (op === 'test') {
-      if (!equal(node, value)) fail('test operation failed');
-      return node;
-    }
-    fail('path does not exist');
-  }
-  const [key, ...rest] = path;
-  const last = rest.length === 0;
-  if (isObject(node)) return applyObject(node, key, rest, op, value);
-  if (isArray(node)) return applyArray(node, key, rest, op, value, last);
-  if (isSet(node)) return applySet(node, key, rest, op, value, last);
-  return fail('path does not exist');
-}
-
-function applyObject(node, key, rest, op, value) {
-  const entries = [...node.entries()];
-  const exists = node.has(key);
-  if (rest.length > 0) {
-    if (!exists) fail('path does not exist');
-    const child = applyAt(node.get(key), rest, op, value);
-    return objectOf(entries.map(([k, v]) => [k, equal(k, key) ? child : v]));
-  }
-  if (op === 'add') return objectOf([...entries.filter(([k]) => !equal(k, key)), [key, value]]);
-  if (!exists) fail('path does not exist');
-  if (op === 'remove') return objectOf(entries.filter(([k]) => !equal(k, key)));
-  if (op === 'replace') return objectOf(entries.map(([k, v]) => [k, equal(k, key) ? value : v]));
-  if (!equal(node.get(key), value)) fail('test operation failed');
-  return node;
-}
-
-function applyArray(node, key, rest, op, value, last) {
-  const items = [...node];
-  if (!last) {
-    const index = arrayIndex(key, items.length, false);
-    items[index] = applyAt(items[index], rest, op, value);
-    return arrayOf(items);
-  }
-  if (op === 'add') {
-    items.splice(arrayIndex(key, items.length, true), 0, value);
-    return arrayOf(items);
-  }
-  const index = arrayIndex(key, items.length, false);
-  if (op === 'remove') items.splice(index, 1);
-  else if (op === 'replace') items[index] = value;
-  else if (!equal(items[index], value)) fail('test operation failed');
-  return arrayOf(items);
-}
-
-function applySet(node, key, rest, op, value, last) {
-  const items = [...node.values()];
-  const exists = node.has(key);
-  if (!last) {
-    if (!exists) fail('path does not exist');
-    const child = applyAt(items.find((item) => equal(item, key)), rest, op, value);
-    return setOf([...items.filter((item) => !equal(item, key)), child]);
-  }
-  if (op === 'add') {
-    if (!equal(key, value)) fail('path does not exist');
-    return setOf([...items, value]);
-  }
-  if (!exists) fail('path does not exist');
-  if (op === 'remove') return setOf(items.filter((item) => !equal(item, key)));
-  if (op === 'replace') return setOf([...items.filter((item) => !equal(item, key)), value]);
-  if (!equal(key, value)) fail('test operation failed');
-  return node;
-}
-
-function patchFields(operation) {
-  if (!isObject(operation)) fail('patch must be an object');
+function applyOp(root, operation) {
+  if (!operation.has('path')) fail("missing required attribute 'path'");
+  if (!operation.has('op')) fail("missing required attribute 'op'");
   const op = operation.get('op');
-  if (!isString(op)) fail('missing or invalid op field');
-  if (!operation.has('path')) fail('missing path field');
-  return { op, path: parsePath(operation.get('path')), operation };
-}
-
-function requiredValue(operation) {
-  if (!operation.has('value')) fail('missing value field');
-  return operation.get('value');
-}
-
-function applyOperation(doc, operation) {
-  const { op, path } = patchFields(operation);
-  if (op === 'add' || op === 'replace' || op === 'test') {
-    return applyAt(doc, path, op, requiredValue(operation));
+  if (!isString(op)) fail(`attribute 'op' must be a string but found: ${typeName(op)}`);
+  const segs = segmentsOf(operation.get('path'));
+  if (!['add', 'remove', 'replace', 'move', 'copy', 'test'].includes(op)) fail(`unrecognized op: '${op}'`);
+  if (op === 'remove') {
+    deleteAt(root, segs);
+    return root;
   }
-  if (op === 'remove') return applyAt(doc, path, op, null);
-  if (op === 'copy' || op === 'move') {
-    if (!operation.has('from')) fail('missing from field');
-    const from = parsePath(operation.get('from'));
-    const value = getAt(doc, from);
-    if (op === 'copy') return applyAt(doc, path, 'add', value);
-    if (from.length === path.length && from.every((key, i) => equal(key, path[i]))) return doc;
-    if (path.length > from.length && from.every((key, i) => equal(key, path[i]))) {
-      fail('cannot move a value into its own child');
-    }
-    return applyAt(applyAt(doc, from, 'remove', null), path, 'add', value);
+  if (op === 'move' || op === 'copy') {
+    if (!operation.has('from')) fail("missing required attribute 'from'");
+    const from = segmentsOf(operation.get('from'));
+    const value = getAt(root, from);
+    if (op === 'copy') return insertAt(root, segs, value);
+    deleteAt(root, from);
+    return insertAt(root, segs, value);
   }
-  return fail(`unknown patch operation: ${op}`);
+  if (!operation.has('value')) fail("missing required attribute 'value'");
+  const value = operation.get('value');
+  if (op === 'add') return insertAt(root, segs, value);
+  if (op === 'replace') {
+    deleteAt(root, segs);
+    return insertAt(root, segs, value);
+  }
+  const found = getAt(root, segs);
+  if (found === NIL || !equal(found, value)) {
+    fail(`value from EditTree != patch value.\n\nExpected: ${termText(value)}\n\nFound: ${found === NIL ? '<nil>' : termText(found)}`);
+  }
+  return root;
 }
 
 defineBuiltin('json.patch', {
   fn: (args) => {
     const patches = operandOf(NAME, 2, args[1], 'array');
-    let doc = args[0];
-    for (const operation of patches) doc = applyOperation(doc, operation);
-    return doc;
+    let root = nodeOf(args[0]);
+    for (const operation of patches) {
+      if (!isObject(operation)) fail('must be an array of JSON-Patch objects, but at least one element is not an object');
+      root = applyOp(root, operation);
+    }
+    return finish(root);
   },
 });
 
 defineBuiltin('json.pointer_escape', {
-  fn: (args) => operandOf('json.pointer_escape', 1, args[0], 'string')
-    .replaceAll('~', '~0').replaceAll('/', '~1'),
+  fn: (args) => operandOf('json.pointer_escape', 1, args[0], 'string').replaceAll('~', '~0').replaceAll('/', '~1'),
 });
